@@ -110,6 +110,8 @@ public final class FfmpegLibrary {
     return true;
   }
 
+  private static final String AUDIO_MIME_TYPE_SPEEX = "audio/x-speex";
+
   /**
    * Returns the name of the FFmpeg decoder that could be used to decode the format, or {@code null}
    * if it's unsupported.
@@ -117,6 +119,8 @@ public final class FfmpegLibrary {
   @Nullable
   /* package */ static String getCodecName(String mimeType) {
     switch (mimeType) {
+      case AUDIO_MIME_TYPE_SPEEX:
+        return "speex";
       case MimeTypes.AUDIO_AAC:
         return "aac";
       case MimeTypes.AUDIO_MPEG:
