@@ -34,7 +34,7 @@ dependencies {
     implementation project(modulePrefix + 'lib-datasource')
 //    implementation 'io.antmedia:rtmp-client:3.2.0'
 //    implementation(name: 'rtmp-client-debug', ext: 'aar')
-    implementation files('libs/rtmp-client-debug.aar')
+    implementation files('libs/rtmp-client-release.aar')
 
     implementation 'androidx.annotation:annotation:' + androidxAnnotationVersion
     compileOnly 'com.google.errorprone:error_prone_annotations:' + errorProneVersion
