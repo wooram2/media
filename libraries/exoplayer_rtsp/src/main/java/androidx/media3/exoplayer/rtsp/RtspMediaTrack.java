@@ -447,24 +447,39 @@ import com.google.common.collect.ImmutableMap;
           maxDonDiff == 0, "non-zero sprop-max-don-diff " + maxDonDiff + " is not supported");
     }
 
-    checkArgument(
-        fmtpAttributes.containsKey(PARAMETER_H265_SPROP_VPS), "missing sprop-vps parameter");
-    String spropVPS = checkNotNull(fmtpAttributes.get(PARAMETER_H265_SPROP_VPS));
-    checkArgument(
-        fmtpAttributes.containsKey(PARAMETER_H265_SPROP_SPS), "missing sprop-sps parameter");
-    String spropSPS = checkNotNull(fmtpAttributes.get(PARAMETER_H265_SPROP_SPS));
-    checkArgument(
-        fmtpAttributes.containsKey(PARAMETER_H265_SPROP_PPS), "missing sprop-pps parameter");
-    String spropPPS = checkNotNull(fmtpAttributes.get(PARAMETER_H265_SPROP_PPS));
-    ImmutableList<byte[]> initializationData =
-        ImmutableList.of(
-            getInitializationDataFromParameterSet(spropVPS),
-            getInitializationDataFromParameterSet(spropSPS),
-            getInitializationDataFromParameterSet(spropPPS));
-    formatBuilder.setInitializationData(initializationData);
+    ImmutableList.Builder<byte[]> initializationDataBuilder = ImmutableList.builder();
+
+    String spropVPS = fmtpAttributes.get(PARAMETER_H265_SPROP_VPS);
+    if (spropVPS != null) {
+      initializationDataBuilder.add(getInitializationDataFromParameterSet(spropVPS));
+    }
+
+    String spropSPS = fmtpAttributes.get(PARAMETER_H265_SPROP_SPS);
+    byte[] spsNalDataWithStartCode = null;
+    if (spropSPS != null) {
+      spsNalDataWithStartCode = getInitializationDataFromParameterSet(spropSPS);
+      initializationDataBuilder.add(spsNalDataWithStartCode);
+    }
+
+    String spropPPS = fmtpAttributes.get(PARAMETER_H265_SPROP_PPS);
+    if (spropPPS != null) {
+      initializationDataBuilder.add(getInitializationDataFromParameterSet(spropPPS));
+    }
+
+    ImmutableList<byte[]> initializationData = initializationDataBuilder.build();
+    if (!initializationData.isEmpty()) {
+      formatBuilder.setInitializationData(initializationData);
+    }
+
+    if (spsNalDataWithStartCode == null) {
+      formatBuilder
+              .setSampleMimeType(MimeTypes.VIDEO_H265)
+              .setWidth(1280)
+              .setHeight(720);
+      return;
+    }
 
     // Process the SPS (Sequence Parameter Set).
-    byte[] spsNalDataWithStartCode = initializationData.get(1);
     NalUnitUtil.H265SpsData spsData =
         NalUnitUtil.parseH265SpsNalUnit(
             spsNalDataWithStartCode,
