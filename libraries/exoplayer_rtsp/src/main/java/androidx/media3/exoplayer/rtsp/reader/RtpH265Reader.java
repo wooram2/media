@@ -20,6 +20,7 @@ import static androidx.media3.common.util.Assertions.checkStateNotNull;
 import static androidx.media3.exoplayer.rtsp.reader.RtpReaderUtils.toSampleTimeUs;
 
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.ParserException;
 import androidx.media3.common.util.Log;
 import androidx.media3.common.util.ParsableByteArray;
@@ -29,8 +30,14 @@ import androidx.media3.exoplayer.rtsp.RtpPacket;
 import androidx.media3.exoplayer.rtsp.RtpPayloadFormat;
 import androidx.media3.extractor.ExtractorOutput;
 import androidx.media3.extractor.TrackOutput;
+
+import com.google.common.base.Preconditions;
+
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 import org.checkerframework.checker.nullness.qual.RequiresNonNull;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Parses an H265 byte stream carried on RTP packets, and extracts H265 Access Units. Refer to
@@ -55,6 +62,13 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 
   private static final int NAL_IDR_N_LP = 20;
 
+  /** VPS/SPS/PPS NAL unit types. */
+  private static final int NAL_VPS = 32;
+
+  private static final int NAL_SPS = 33;
+
+  private static final int NAL_PPS = 34;
+
   /** Scratch for Fragmentation Unit RTP packets. */
   private final ParsableByteArray fuScratchBuffer;
 
@@ -65,11 +79,31 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
   private @C.BufferFlags int bufferFlags;
   private long firstReceivedTimestamp;
   private int previousSequenceNumber;
+  private long previousTimestamp;
 
   /** The combined size of a sample that is fragmented into multiple RTP packets. */
   private int fragmentedSampleSizeBytes;
 
   private long startTimeOffsetUs;
+
+  /**
+   * If a Fragmentation Unit is lost then following units corresponding to the same NAL unit should
+   * be discarded (RFC7798 Section 4.4.3).
+   */
+  private boolean isCurrentAccessUnitCorrupted;
+
+  private boolean isProcessingFragmentationUnit;
+
+  /** Indicates whether the output format has been set with VPS/SPS/PPS initialization data. If false, */
+  private boolean outputFormatReady;
+
+  /** Whether the reader is waiting for the first key frame after output format is ready. */
+  private boolean waitingForKeyFrame;
+
+  // VPS/SPS/PPS NAL units collected from incoming packets, used for output format initialization.
+  private byte @MonotonicNonNull [] vpsNalUnit;
+  private byte @MonotonicNonNull [] spsNalUnit;
+  private byte @MonotonicNonNull [] ppsNalUnit;
 
   /** Creates an instance. */
   public RtpH265Reader(RtpPayloadFormat payloadFormat) {
@@ -78,6 +112,9 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
     this.payloadFormat = payloadFormat;
     firstReceivedTimestamp = C.TIME_UNSET;
     previousSequenceNumber = C.INDEX_UNSET;
+    previousTimestamp = C.TIME_UNSET;
+    isCurrentAccessUnitCorrupted = false;
+    isProcessingFragmentationUnit = false;
   }
 
   @Override
@@ -91,47 +128,109 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 
   @Override
   public void consume(ParsableByteArray data, long timestamp, int sequenceNumber, boolean rtpMarker)
-      throws ParserException {
+          throws ParserException {
     if (data.getData().length == 0) {
       throw ParserException.createForMalformedManifest("Empty RTP data packet.", /* cause= */ null);
     }
+    Preconditions.checkNotNull(trackOutput);
+
+    // 1. Detect AU Boundary by timestamp change.
+    if (previousTimestamp != C.TIME_UNSET && timestamp != previousTimestamp) {
+      resetReaderStateForNewAccessUnit();
+    }
+
     // NAL Unit Header.type (RFC7798 Section 1.1.4).
     int payloadType = (data.getData()[0] >> 1) & 0x3F;
 
-    checkStateNotNull(trackOutput);
-    if (payloadType >= 0 && payloadType < RTP_PACKET_TYPE_AP) {
-      processSingleNalUnitPacket(data);
-    } else if (payloadType == RTP_PACKET_TYPE_AP) {
-      // TODO: Support AggregationPacket mode.
-      throw new UnsupportedOperationException("need to implement processAggregationPacket");
-    } else if (payloadType == RTP_PACKET_TYPE_FU) {
-      processFragmentationUnitPacket(data, sequenceNumber);
-    } else {
-      throw ParserException.createForMalformedManifest(
-          String.format("RTP H265 payload type [%d] not supported.", payloadType),
-          /* cause= */ null);
+    // 1.5 Update output format if not ready by collecting VPS/SPS/PPS from incoming packets until the first key frame is received.
+    if (!outputFormatReady) {
+      collectParameterSetsFromPacket(data, payloadType);
+      maybeUpdateOutputFormatWithCollectedParameterSets();
     }
 
-    if (rtpMarker) {
+    boolean containsKeyFrame = containsKeyFrame(data, payloadType);
+
+    boolean canOutputPacket = outputFormatReady && (!waitingForKeyFrame || containsKeyFrame);
+    if (canOutputPacket && waitingForKeyFrame && containsKeyFrame) {
+      waitingForKeyFrame = false;
+    }
+
+    if (!canOutputPacket) {
       if (firstReceivedTimestamp == C.TIME_UNSET) {
         firstReceivedTimestamp = timestamp;
       }
-
-      long timeUs =
-          toSampleTimeUs(
-              startTimeOffsetUs, timestamp, firstReceivedTimestamp, MEDIA_CLOCK_FREQUENCY);
-      trackOutput.sampleMetadata(
-          timeUs, bufferFlags, fragmentedSampleSizeBytes, /* offset= */ 0, /* cryptoData= */ null);
-      fragmentedSampleSizeBytes = 0;
+      if (rtpMarker) {
+        resetReaderStateForNewAccessUnit();
+      }
+      previousTimestamp = timestamp;
+      previousSequenceNumber = sequenceNumber;
+      return;
     }
 
+    // 2. Handle Packet Processing.
+    if (!isCurrentAccessUnitCorrupted) {
+
+      // If we were processing an FU and get a non-FU packet, the FU was interrupted/corrupted.
+      if (isProcessingFragmentationUnit && payloadType != RTP_PACKET_TYPE_FU) {
+        isCurrentAccessUnitCorrupted = true;
+      }
+
+      if (!isCurrentAccessUnitCorrupted) {
+        if (payloadType >= 0 && payloadType < RTP_PACKET_TYPE_AP) {
+          processSingleNalUnitPacket(
+                  data,
+                  sequenceNumber,
+                  rtpMarker,
+                  timestamp);
+        } else if (payloadType == RTP_PACKET_TYPE_AP) {
+          processAggregationPacket(
+                  data,
+                  sequenceNumber,
+                  rtpMarker,
+                  timestamp);
+        } else if (payloadType == RTP_PACKET_TYPE_FU) {
+          processFragmentationUnitPacket(
+                  data,
+                  sequenceNumber,
+                  rtpMarker,
+                  timestamp);
+        } else {
+          throw ParserException.createForMalformedManifest(
+                  Util.formatInvariant("RTP H265 payload type [%d] not supported.", payloadType),
+                  /* cause= */ null);
+        }
+      }
+    }
+
+    // 3. Metadata and State Update.
+    if (firstReceivedTimestamp == C.TIME_UNSET) {
+      firstReceivedTimestamp = timestamp;
+    }
+
+    if (rtpMarker) {
+      if (!isCurrentAccessUnitCorrupted) {
+        long timeUs =
+                toSampleTimeUs(
+                        startTimeOffsetUs, timestamp, firstReceivedTimestamp, MEDIA_CLOCK_FREQUENCY);
+        trackOutput.sampleMetadata(
+                timeUs,
+                bufferFlags,
+                fragmentedSampleSizeBytes,
+                /* offset= */ 0,
+                /* cryptoData= */ null);
+      }
+      resetReaderStateForNewAccessUnit();
+    }
+
+    previousTimestamp = timestamp;
     previousSequenceNumber = sequenceNumber;
   }
 
   @Override
   public void seek(long nextRtpTimestamp, long timeUs) {
     firstReceivedTimestamp = nextRtpTimestamp;
-    fragmentedSampleSizeBytes = 0;
+    previousTimestamp = C.TIME_UNSET;
+    resetReaderStateForNewAccessUnit();
     startTimeOffsetUs = timeUs;
   }
 
@@ -144,7 +243,12 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
    * #bufferFlags} and {@link #fragmentedSampleSizeBytes} accordingly.
    */
   @RequiresNonNull("trackOutput")
-  private void processSingleNalUnitPacket(ParsableByteArray data) {
+  private void processSingleNalUnitPacket(
+          ParsableByteArray data,
+          int packetSequenceNumber,
+          boolean rtpMarker,
+          long timestamp
+  ) {
     //  The structure a single NAL unit packet.
     //     0                   1                   2                   3
     //     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -164,7 +268,87 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
     fragmentedSampleSizeBytes += numBytesInData;
 
     int nalHeaderType = (data.getData()[0] >> 1) & 0x3F;
+
+    Log.i(TAG,
+            "SU type=" + nalHeaderType
+                    + ", marker=" + rtpMarker
+                    + ", seq=" + packetSequenceNumber
+                    + ", timestamp=" + timestamp);
+
     bufferFlags = getBufferFlagsFromNalType(nalHeaderType);
+  }
+
+  /**
+   * Processes Aggregation packet (RFC7798 Section 4.4.2).
+   *
+   * <p>Outputs 2 or more NAL Unit (with start code prepended) to {@link #trackOutput}. Sets {@link
+   * #bufferFlags} and {@link #fragmentedSampleSizeBytes} accordingly.
+   */
+  @RequiresNonNull("trackOutput")
+  private void processAggregationPacket(
+          ParsableByteArray data,
+          int packetSequenceNumber,
+          boolean rtpMarker,
+          long timestamp
+  ) throws ParserException {
+    //  The structure of an Aggregation Packet.
+    //    0                   1                   2                   3
+    //    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+    //   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+    //   |    PayloadHdr (Type=48)       |                               |
+    //   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               |
+    //   |                                                               |
+    //   |             two or more aggregation units                     |
+    //   |                                                               |
+    //   |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+    //   |                               :...OPTIONAL RTP padding        |
+    //   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+
+    // The structure of aggregation unit
+    //   0                   1                   2                   3
+    //   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+    //   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+    //                   :       DONL (conditional)      |   NALU size   |
+    //   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+    //   |   NALU size   |                                               |
+    //   +-+-+-+-+-+-+-+-+         NAL unit                              |
+    //   |                                                               |
+    //   |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+    //   |                               :
+    //   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+
+    // Since sprop-max-don-diff != 0 is not supported, DONL won't present in the packet.
+
+    int nalUnitsCount = 0;
+    data.setPosition(2); // skipping payload header (2 bytes)
+    while (data.bytesLeft() > 2) {
+      int nalUnitSize = data.readUnsignedShort(); // 2 bytes of NAL unit size
+      int nalHeaderType = NalUnitUtil.getH265NalUnitType(data.getData(), data.getPosition() - 3);
+      Log.i(TAG,
+              "AU type=" + nalHeaderType
+                      + ", marker=" + rtpMarker
+                      + ", seq=" + packetSequenceNumber
+                      + ", timestamp=" + timestamp);
+
+      if (data.bytesLeft() < nalUnitSize) {
+        throw ParserException.createForMalformedManifest(
+                "Malformed Aggregation Packet. NAL unit size exceeds packet size.", /* cause= */ null);
+      }
+
+      fragmentedSampleSizeBytes += writeStartCode();
+      trackOutput.sampleData(data, nalUnitSize);
+      fragmentedSampleSizeBytes += nalUnitSize;
+      bufferFlags |= getBufferFlagsFromNalType(nalHeaderType);
+      nalUnitsCount++;
+    }
+    if (data.bytesLeft() > 0) {
+      throw ParserException.createForMalformedManifest(
+              "Malformed Aggregation Packet. Packet size exceeds NAL unit size.", /* cause= */ null);
+    }
+    if (nalUnitsCount < 2) {
+      throw ParserException.createForMalformedManifest(
+              "Aggregation Packet must contain at least 2 NAL units.", /* cause= */ null);
+    }
   }
 
   /**
@@ -177,8 +361,13 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
    * #trackOutput}. Sets {@link #bufferFlags} and {@link #fragmentedSampleSizeBytes} accordingly.
    */
   @RequiresNonNull("trackOutput")
-  private void processFragmentationUnitPacket(ParsableByteArray data, int packetSequenceNumber)
-      throws ParserException {
+  private void processFragmentationUnitPacket(
+          ParsableByteArray data,
+          int packetSequenceNumber,
+          boolean rtpMarker,
+          long timestamp
+  )
+          throws ParserException {
     //  The structure of an FU packet.
     //    0                   1                   2                   3
     //    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -215,7 +404,21 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
     boolean isFirstFuPacket = (fuHeader & 0x80) > 0;
     boolean isLastFuPacket = (fuHeader & 0x40) > 0;
 
+    Log.i(TAG,
+            "FU type=" + nalUnitType
+                    + ", S=" + isFirstFuPacket
+                    + ", E=" + isLastFuPacket
+                    + ", marker=" + rtpMarker
+                    + ", seq=" + packetSequenceNumber
+                    + ", timestamp=" + timestamp);
+
     if (isFirstFuPacket) {
+      if (isProcessingFragmentationUnit) {
+        // Interruption: A new FU started before the previous one finished.
+        isCurrentAccessUnitCorrupted = true;
+        fragmentedSampleSizeBytes = 0;
+      }
+      isProcessingFragmentationUnit = true;
       // Prepends starter code.
       fragmentedSampleSizeBytes += writeStartCode();
 
@@ -224,20 +427,24 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
       // RTP byte 1: repurposed as HEVC HALU byte 0, copy NALU type.
       // RTP Byte 2: repurposed as HEVC HALU byte 1, layerId required to be zero, copying only tid.
       // Set data position from byte 1 as byte 0 is ignored.
-      data.getData()[1] = (byte) ((nalUnitType << 1) & 0x7F);
-      data.getData()[2] = (byte) tid;
-      fuScratchBuffer.reset(data.getData());
+      fuScratchBuffer.reset(data.getData().clone());
+      fuScratchBuffer.getData()[1] = (byte) ((nalUnitType << 1) & 0x7F);
+      fuScratchBuffer.getData()[2] = (byte) tid;
       fuScratchBuffer.setPosition(1);
     } else {
+      if (isCurrentAccessUnitCorrupted) {
+        return;
+      }
       // Check that this packet is in the sequence of the previous packet.
       int expectedSequenceNumber = (previousSequenceNumber + 1) % RtpPacket.MAX_SEQUENCE_NUMBER;
       if (packetSequenceNumber != expectedSequenceNumber) {
+        isCurrentAccessUnitCorrupted = true;
         Log.w(
-            TAG,
-            Util.formatInvariant(
-                "Received RTP packet with unexpected sequence number. Expected: %d; received: %d."
-                    + " Dropping packet.",
-                expectedSequenceNumber, packetSequenceNumber));
+                TAG,
+                Util.formatInvariant(
+                        "Received RTP packet with unexpected sequence number. Expected: %d; received: %d."
+                                + " Dropping packet.",
+                        expectedSequenceNumber, packetSequenceNumber));
         return;
       }
 
@@ -251,14 +458,152 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
     fragmentedSampleSizeBytes += fragmentSize;
 
     if (isLastFuPacket) {
+      isProcessingFragmentationUnit = false;
       bufferFlags = getBufferFlagsFromNalType(nalUnitType);
     }
+  }
+
+  private void collectParameterSetsFromPacket(ParsableByteArray data, int payloadType)
+          throws ParserException {
+    if (payloadType >= 0 && payloadType < RTP_PACKET_TYPE_AP) {
+      collectParameterSetIfNeeded(data.getData(), data.getPosition(), data.bytesLeft());
+    } else if (payloadType == RTP_PACKET_TYPE_AP) {
+      collectParameterSetsFromAggregationPacket(data);
+    }
+  }
+
+  private void collectParameterSetsFromAggregationPacket(ParsableByteArray data)
+          throws ParserException {
+    int position = 2; // Skip PayloadHdr.
+    byte[] bytes = data.getData();
+    int limit = data.limit();
+
+    while (limit - position > 2) {
+      int nalUnitSize = ((bytes[position] & 0xFF) << 8) | (bytes[position + 1] & 0xFF);
+      position += 2;
+      if (nalUnitSize <= 0 || nalUnitSize > limit - position) {
+        throw ParserException.createForMalformedManifest(
+                "Malformed Aggregation Packet. NAL unit size exceeds packet size.",
+                /* cause= */ null);
+      }
+      collectParameterSetIfNeeded(bytes, position, nalUnitSize);
+      position += nalUnitSize;
+    }
+  }
+
+  private void collectParameterSetIfNeeded(byte[] bytes, int offset, int length) {
+    if (length < 2) {
+      return;
+    }
+    int nalType = getNalUnitType(bytes, offset);
+    byte[] nalWithStartCode;
+    switch (nalType) {
+      case NAL_VPS:
+        if (vpsNalUnit == null) {
+          nalWithStartCode = copyNalUnitWithStartCode(bytes, offset, length);
+          vpsNalUnit = nalWithStartCode;
+        }
+        break;
+      case NAL_SPS:
+        if (spsNalUnit == null) {
+          nalWithStartCode = copyNalUnitWithStartCode(bytes, offset, length);
+          spsNalUnit = nalWithStartCode;
+        }
+        break;
+      case NAL_PPS:
+        if (ppsNalUnit == null) {
+          nalWithStartCode = copyNalUnitWithStartCode(bytes, offset, length);
+          ppsNalUnit = nalWithStartCode;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  private static byte[] copyNalUnitWithStartCode(byte[] bytes, int offset, int length) {
+    byte[] nalUnit = new byte[NalUnitUtil.NAL_START_CODE.length + length];
+    System.arraycopy(NalUnitUtil.NAL_START_CODE, 0, nalUnit, 0, NalUnitUtil.NAL_START_CODE.length);
+    System.arraycopy(bytes, offset, nalUnit, NalUnitUtil.NAL_START_CODE.length, length);
+    return nalUnit;
+  }
+
+  @RequiresNonNull("trackOutput")
+  private void maybeUpdateOutputFormatWithCollectedParameterSets() {
+    if (outputFormatReady || vpsNalUnit == null || spsNalUnit == null || ppsNalUnit == null) {
+      return;
+    }
+
+    List<byte[]> initializationData = new ArrayList<>();
+    initializationData.add(vpsNalUnit);
+    initializationData.add(spsNalUnit);
+    initializationData.add(ppsNalUnit);
+
+    Format formatWithInitializationData =
+            payloadFormat.format.buildUpon().setInitializationData(initializationData).build();
+    trackOutput.format(formatWithInitializationData);
+    outputFormatReady = true;
+    waitingForKeyFrame = true;
+    Log.i(TAG, "Collected H265 VPS/SPS/PPS from RTP and updated output format.");
+  }
+
+  private static boolean containsKeyFrame(ParsableByteArray data, int payloadType)
+          throws ParserException {
+    if (payloadType >= 0 && payloadType < RTP_PACKET_TYPE_AP) {
+      return isKeyFrameNalType(getNalUnitType(data.getData(), data.getPosition()));
+    }
+    if (payloadType == RTP_PACKET_TYPE_AP) {
+      return aggregationPacketContainsKeyFrame(data);
+    }
+    if (payloadType == RTP_PACKET_TYPE_FU && data.limit() >= FU_PAYLOAD_OFFSET) {
+      int fuHeader = data.getData()[2];
+      int nalUnitType = fuHeader & 0x3F;
+      return isKeyFrameNalType(nalUnitType);
+    }
+    return false;
+  }
+
+  private static boolean aggregationPacketContainsKeyFrame(ParsableByteArray data)
+          throws ParserException {
+    int position = 2; // Skip PayloadHdr.
+    byte[] bytes = data.getData();
+    int limit = data.limit();
+
+    while (limit - position > 2) {
+      int nalUnitSize = ((bytes[position] & 0xFF) << 8) | (bytes[position + 1] & 0xFF);
+      position += 2;
+      if (nalUnitSize <= 0 || nalUnitSize > limit - position) {
+        throw ParserException.createForMalformedManifest(
+                "Malformed Aggregation Packet. NAL unit size exceeds packet size.",
+                /* cause= */ null);
+      }
+      if (isKeyFrameNalType(getNalUnitType(bytes, position))) {
+        return true;
+      }
+      position += nalUnitSize;
+    }
+    return false;
+  }
+
+  private static boolean isKeyFrameNalType(int nalType) {
+    return nalType == NAL_IDR_W_RADL || nalType == NAL_IDR_N_LP;
+  }
+
+  private static int getNalUnitType(byte[] bytes, int offset) {
+    return (bytes[offset] >> 1) & 0x3F;
+  }
+
+  private void resetReaderStateForNewAccessUnit() {
+    isCurrentAccessUnitCorrupted = false;
+    isProcessingFragmentationUnit = false;
+    fragmentedSampleSizeBytes = 0;
+    bufferFlags = 0;
   }
 
   private int writeStartCode() {
     nalStartCodeArray.setPosition(/* position= */ 0);
     int bytesWritten = nalStartCodeArray.bytesLeft();
-    checkNotNull(trackOutput).sampleData(nalStartCodeArray, bytesWritten);
+    Preconditions.checkNotNull(trackOutput).sampleData(nalStartCodeArray, bytesWritten);
     return bytesWritten;
   }
 

@@ -472,6 +472,8 @@ import com.google.common.collect.ImmutableMap;
     }
 
     if (spsNalDataWithStartCode == null) {
+      // Dummy is set temporarily to make sure the track is playable.
+      // Then the actual format will be extracted from the media stream. and the format will be updated in RtpH265Reader.
       formatBuilder
               .setSampleMimeType(MimeTypes.VIDEO_H265)
               .setWidth(1280)
