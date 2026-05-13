@@ -31,6 +31,7 @@ import java.util.Collections;
   private static final int AUDIO_FORMAT_ALAW = 7;
   private static final int AUDIO_FORMAT_ULAW = 8;
   private static final int AUDIO_FORMAT_AAC = 10;
+  private static final int AUDIO_FORMAT_SPEEX = 11;
 
   private static final int AAC_PACKET_TYPE_SEQUENCE_HEADER = 0;
   private static final int AAC_PACKET_TYPE_AAC_RAW = 1;
@@ -56,6 +57,7 @@ import java.util.Collections;
     if (!hasParsedAudioDataHeader) {
       int header = data.readUnsignedByte();
       audioFormat = (header >> 4) & 0x0F;
+
       if (audioFormat == AUDIO_FORMAT_MP3) {
         int sampleRateIndex = (header >> 2) & 0x03;
         int sampleRate = AUDIO_SAMPLING_RATE_TABLE[sampleRateIndex];
@@ -78,6 +80,16 @@ import java.util.Collections;
                 .build();
         output.format(format);
         hasOutputFormat = true;
+      } else if (audioFormat == AUDIO_FORMAT_SPEEX) {
+        output.format(
+                new Format.Builder()
+                        .setContainerMimeType(MimeTypes.VIDEO_FLV)
+                        .setSampleMimeType("audio/x-speex")
+                        .setChannelCount(1)
+                        .setSampleRate(16000)
+                        .build()
+        );
+        hasOutputFormat = true;
       } else if (audioFormat != AUDIO_FORMAT_AAC) {
         throw new UnsupportedFormatException("Audio format not supported: " + audioFormat);
       }
@@ -91,7 +103,7 @@ import java.util.Collections;
 
   @Override
   protected boolean parsePayload(ParsableByteArray data, long timeUs) throws ParserException {
-    if (audioFormat == AUDIO_FORMAT_MP3) {
+    if (audioFormat == AUDIO_FORMAT_MP3 || audioFormat == AUDIO_FORMAT_SPEEX) {
       int sampleSize = data.bytesLeft();
       output.sampleData(data, sampleSize);
       output.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, sampleSize, 0, null);
