@@ -269,11 +269,11 @@ import java.util.List;
 
     int nalHeaderType = (data.getData()[0] >> 1) & 0x3F;
 
-    Log.i(TAG,
-            "SU type=" + nalHeaderType
-                    + ", marker=" + rtpMarker
-                    + ", seq=" + packetSequenceNumber
-                    + ", timestamp=" + timestamp);
+//    Log.d(TAG,
+//            "SU type=" + nalHeaderType
+//                    + ", marker=" + rtpMarker
+//                    + ", seq=" + packetSequenceNumber
+//                    + ", timestamp=" + timestamp);
 
     bufferFlags = getBufferFlagsFromNalType(nalHeaderType);
   }
@@ -324,7 +324,7 @@ import java.util.List;
     while (data.bytesLeft() > 2) {
       int nalUnitSize = data.readUnsignedShort(); // 2 bytes of NAL unit size
       int nalHeaderType = NalUnitUtil.getH265NalUnitType(data.getData(), data.getPosition() - 3);
-      Log.i(TAG,
+      Log.d(TAG,
               "AU type=" + nalHeaderType
                       + ", marker=" + rtpMarker
                       + ", seq=" + packetSequenceNumber
